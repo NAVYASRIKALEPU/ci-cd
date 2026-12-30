@@ -1,11 +1,11 @@
 name: Pre-Merge CI/CD Failure Gate (NAVYASRIKALEPU/ci-cd)
 
-# Zero-runner pre-build architecture:
+# Advanced zero-runner pre-build architecture:
 # Configure a GitHub pull_request webhook pointing to:
-#   POST <PREDICTOR_URL>/webhooks/github
+#   POST https://pre-merge-guard.onrender.com/webhooks/github
 # PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
 # runner starts, posts a commit status check, and dispatches this workflow
-# with the chosen routing_tier and recommended_tests.
+# with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +23,11 @@ on:
         description: "PreMerge Guard prediction ID for feedback loop"
         required: true
         type: string
+      pr_number:
+        description: "Pull request number (supports fork PR checkouts)"
+        required: false
+        default: ""
+        type: string
       pr_sha:
         description: "Pull request head commit SHA to test"
         required: false
@@ -35,22 +40,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.pr_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Switch to PR head commit (supports fork PRs)
+        if: inputs.pr_number != '' || inputs.pr_sha != ''
+        run: |
+          if [ -n "${{ inputs.pr_number }}" ]; then
+            git fetch origin "refs/pull/${{ inputs.pr_number }}/head:pr-head" && git checkout pr-head
+          elif [ -n "${{ inputs.pr_sha }}" ]; then
+            git checkout "${{ inputs.pr_sha }}"
+          fi
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
+      - name: Resolve existing TIA test targets
+        id: tia
+        run: |
+          EXISTING=""
+          for t in ${{ inputs.recommended_tests }}; do
+            FILE_PART="${t%%::*}"
+            [ -e "$FILE_PART" ] && EXISTING="$EXISTING $t"
+          done
+          echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
+
       - name: FAST_TRACK targeted verification (dotnet)
         if: inputs.routing_tier == 'FAST_TRACK'
         run: |
-          TESTS="${{ inputs.recommended_tests }}"
-          dotnet test --no-build --verbosity minimal || true
+          EXISTING="${{ steps.tia.outputs.targets }}"
+          dotnet test --verbosity minimal || true
 
       - name: FAIL_FAST high-risk execution (dotnet)
         if: inputs.routing_tier == 'FAIL_FAST'
         run: |
-          TESTS="${{ inputs.recommended_tests }}"
+          EXISTING="${{ steps.tia.outputs.targets }}"
           dotnet test --blame-hang-timeout 2m --verbosity normal
 
       - name: STANDARD full test suite (dotnet)
@@ -58,15 +82,14 @@ jobs:
         run: |
           dotnet test
 
-      - name: Report outcome & reinforce line heatmap
+      - name: Report outcome & update PR commit status
         if: always()
         env:
-          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
-          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           OUTCOME="PASS"
           [ "${{ job.status }}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
           curl -sf -X POST "${PREDICTOR_URL}/feedback" \
             -H "Content-Type: application/json" \
-            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
-            -d "{\"prediction_id\":\"${{ inputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\"}" || true
+            -d "{\"prediction_id\":\"${{ inputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\",\"run_url\":\"$RUN_URL\"}" || true
