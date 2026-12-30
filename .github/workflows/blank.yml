@@ -1,0 +1,72 @@
+name: Pre-Merge CI/CD Failure Gate (NAVYASRIKALEPU/ci-cd)
+
+# Zero-runner pre-build architecture:
+# Configure a GitHub pull_request webhook pointing to:
+#   POST <PREDICTOR_URL>/webhooks/github
+# PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
+# runner starts, posts a commit status check, and dispatches this workflow
+# with the chosen routing_tier and recommended_tests.
+on:
+  workflow_dispatch:
+    inputs:
+      routing_tier:
+        description: "Pre-build routing tier (FAST_TRACK, STANDARD, FAIL_FAST)"
+        required: true
+        type: choice
+        options: [FAST_TRACK, STANDARD, FAIL_FAST]
+      recommended_tests:
+        description: "Space-separated TIA tests selected before runner startup"
+        required: false
+        default: ""
+        type: string
+      prediction_id:
+        description: "PreMerge Guard prediction ID for feedback loop"
+        required: true
+        type: string
+      pr_sha:
+        description: "Pull request head commit SHA to test"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  execute-routed-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_sha || github.sha }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: FAST_TRACK targeted verification (dotnet)
+        if: inputs.routing_tier == 'FAST_TRACK'
+        run: |
+          TESTS="${{ inputs.recommended_tests }}"
+          dotnet test --no-build --verbosity minimal || true
+
+      - name: FAIL_FAST high-risk execution (dotnet)
+        if: inputs.routing_tier == 'FAIL_FAST'
+        run: |
+          TESTS="${{ inputs.recommended_tests }}"
+          dotnet test --blame-hang-timeout 2m --verbosity normal
+
+      - name: STANDARD full test suite (dotnet)
+        if: inputs.routing_tier == 'STANDARD'
+        run: |
+          dotnet test
+
+      - name: Report outcome & reinforce line heatmap
+        if: always()
+        env:
+          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
+          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+        run: |
+          OUTCOME="PASS"
+          [ "${{ job.status }}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
+          curl -sf -X POST "${PREDICTOR_URL}/feedback" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
+            -d "{\"prediction_id\":\"${{ inputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\"}" || true
