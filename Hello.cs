@@ -56,7 +56,6 @@ namespace PreMergeDemo
             var evaluator = new OrderEvaluator();
             var results = new List<TestCaseResult>();
 
-            // Test 1: Standard valid purchase
             var json = await evaluator.ProcessOrderJsonAsync("alice", 120m);
             results.Add(new TestCaseResult(
                 "StandardValidOrder",
