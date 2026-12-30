@@ -1,3 +1,3 @@
 using System;
 
-Console.WriteLine("PULL REQUEST CHANGE");
+Console.WriteLine("PULL REQUEST CHANGES MADE");
