@@ -32,7 +32,6 @@ namespace PreMergeDemo
                 _balances[userId] = updated;
                 await Task.Delay(5);
 
-                // Public schema / serialization payload (UPDATE orders query simulation)
                 var payload = new
                 {
                     query = "UPDATE accounts SET balance = @b WHERE user_id = @u",
