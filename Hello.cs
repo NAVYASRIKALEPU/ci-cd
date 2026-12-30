@@ -32,7 +32,6 @@ namespace PreMergeDemo
                 _balances[userId] = updated;
                 await Task.Delay(5);
 
-                // Public schema / serialization payload (UPDATE orders query simulation)
                 var payload = new
                 {
                     query = "UPDATE accounts SET balance = @b WHERE user_id = @u",
@@ -57,7 +56,6 @@ namespace PreMergeDemo
             var evaluator = new OrderEvaluator();
             var results = new List<TestCaseResult>();
 
-            // Test 1: Standard valid purchase
             var json = await evaluator.ProcessOrderJsonAsync("alice", 120m);
             results.Add(new TestCaseResult(
                 "StandardValidOrder",
