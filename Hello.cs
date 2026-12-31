@@ -63,7 +63,6 @@ namespace PreMergeDemo
                 json
             ));
 
-            // Test 2: Standard insufficient funds guard
             bool blockedOverspend = false;
             try
             {
