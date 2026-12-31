@@ -1,55 +1,94 @@
-name: Pre-Merge CI/CD Failure Gate (NAVYASRIKALEPU/ci-cd)
+name: PreMerge Guard — PR Risk Gate (NAVYASRIKALEPU/ci-cd)
 
-# Advanced zero-runner pre-build architecture:
-# Configure a GitHub pull_request webhook pointing to:
-#   POST https://pre-merge-guard.onrender.com/webhooks/github
-# PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
-# runner starts, posts a commit status check, and dispatches this workflow
-# with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
+# Single self-contained workflow file (NO webhook, NO PAT, NO API key needed):
+#   Commit ONLY this file to .github/workflows/pre_merge_gate.yml on main/master.
+#   (Optional repo variable: PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
 on:
-  workflow_dispatch:
-    inputs:
-      routing_tier:
-        description: "Pre-build routing tier (FAST_TRACK, STANDARD, FAIL_FAST)"
-        required: true
-        type: choice
-        options: [FAST_TRACK, STANDARD, FAIL_FAST]
-      recommended_tests:
-        description: "Space-separated TIA tests selected before runner startup"
-        required: false
-        default: ""
-        type: string
-      prediction_id:
-        description: "PreMerge Guard prediction ID for feedback loop"
-        required: true
-        type: string
-      pr_number:
-        description: "Pull request number (supports fork PR checkouts)"
-        required: false
-        default: ""
-        type: string
-      pr_sha:
-        description: "Pull request head commit SHA to test"
-        required: false
-        default: ""
-        type: string
+  pull_request:
+    branches: [main, master]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
 
 jobs:
-  execute-routed-tests:
+  risk-gate:
+    name: 1. PreMerge Risk Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      routing_tier: ${{ steps.predict.outputs.routing_tier }}
+      recommended_tests: ${{ steps.predict.outputs.recommended_tests }}
+      prediction_id: ${{ steps.predict.outputs.prediction_id }}
+
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Switch to PR head commit (supports fork PRs)
-        if: inputs.pr_number != '' || inputs.pr_sha != ''
+      - name: Score PR & localize crash hotspots
+        id: predict
         run: |
-          if [ -n "${{ inputs.pr_number }}" ]; then
-            git fetch origin "refs/pull/${{ inputs.pr_number }}/head:pr-head" && git checkout pr-head
-          elif [ -n "${{ inputs.pr_sha }}" ]; then
-            git checkout "${{ inputs.pr_sha }}"
-          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          git fetch --no-tags origin "$BASE" "$HEAD" 2>/dev/null || true
+
+          DIFF=$(git diff -U3 "$BASE" "$HEAD" 2>/dev/null | tr -d '\000' | head -c 60000 | jq -Rs .)
+          FILES=$(git diff --name-only "$BASE" "$HEAD" 2>/dev/null | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          [ -z "$FILES" ] && FILES='[]'
+          ADD=$(git diff --numstat "$BASE" "$HEAD" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')
+          DEL=$(git diff --numstat "$BASE" "$HEAD" 2>/dev/null | awk '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}')
+          PAYLOAD=$(jq -n \
+            --arg repo "NAVYASRIKALEPU/ci-cd" \
+            --arg branch "${{ github.head_ref }}" \
+            --arg author "${{ github.actor }}" \
+            --arg sha "$HEAD" \
+            --argjson files "$FILES" \
+            --argjson adds "${ADD:-0}" \
+            --argjson dels "${DEL:-0}" \
+            --argjson diff "${DIFF:-\"\"}" \
+            '{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}')
+
+          # Retries automatically to handle Render free-tier cold starts
+          RESP=$(curl -sS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 \
+            -X POST "${PREDICTOR_URL}/predict" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" || true)
+
+          echo "$RESP" | jq . 2>/dev/null || echo "$RESP"
+
+          TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
+          TESTS=$(echo "$RESP" | jq -r '(.recommended_tests // []) | join(" ")' 2>/dev/null || echo "")
+          PRED_ID=$(echo "$RESP" | jq -r '.prediction_id // ""' 2>/dev/null || echo "")
+          RISK=$(echo "$RESP" | jq -r 'if .risk_score != null then ((.risk_score * 1000 | round) / 10 | tostring) else "N/A" end' 2>/dev/null || echo "N/A")
+          SAVED=$(echo "$RESP" | jq -r '.estimated_minutes_saved // 0' 2>/dev/null || echo "0")
+          echo "routing_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "recommended_tests=$TESTS" >> "$GITHUB_OUTPUT"
+          echo "prediction_id=$PRED_ID" >> "$GITHUB_OUTPUT"
+          {
+            echo "### PreMerge Guard Prediction"
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Routing Tier** | $TIER |"
+            echo "| **Failure Risk** | ${RISK}% |"
+            echo "| **Est. Minutes Saved** | ${SAVED} min |"
+            echo ""
+            echo "#### Suspected Crash Hotspots"
+            echo "$RESP" | jq -r '(.suspected_hotspots // []) | if length == 0 then "- None flagged" else map("- \(.file) : L\(.start_line)–L\(.end_line) — **\(.line_risk_score)/100** (\(.crash_category)): \(.reason)") | join("\n") end' 2>/dev/null || echo "- Unavailable"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  execute-routed-tests:
+    name: 2. Execute Routed Tests (${{ needs.risk-gate.outputs.routing_tier }})
+    needs: risk-gate
+    if: needs.risk-gate.outputs.routing_tier != 'FAST_TRACK' || vars.PREMERGE_SKIP_FAST_TRACK != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -59,37 +98,37 @@ jobs:
         id: tia
         run: |
           EXISTING=""
-          for t in ${{ inputs.recommended_tests }}; do
+          for t in ${{ needs.risk-gate.outputs.recommended_tests }}; do
             FILE_PART="${t%%::*}"
             [ -e "$FILE_PART" ] && EXISTING="$EXISTING $t"
           done
           echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
 
       - name: FAST_TRACK targeted verification (dotnet)
-        if: inputs.routing_tier == 'FAST_TRACK'
+        if: needs.risk-gate.outputs.routing_tier == 'FAST_TRACK'
         run: |
           EXISTING="${{ steps.tia.outputs.targets }}"
-          dotnet test --verbosity minimal || true
+          if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test --verbosity minimal; else echo 'No .NET project/test file found — skipping dotnet test.'; fi
 
       - name: FAIL_FAST high-risk execution (dotnet)
-        if: inputs.routing_tier == 'FAIL_FAST'
+        if: needs.risk-gate.outputs.routing_tier == 'FAIL_FAST'
         run: |
           EXISTING="${{ steps.tia.outputs.targets }}"
-          dotnet test --blame-hang-timeout 2m --verbosity normal
+          if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test --blame-hang-timeout 2m --verbosity normal; else echo 'No .NET project/test file found — skipping dotnet test.'; fi
 
       - name: STANDARD full test suite (dotnet)
-        if: inputs.routing_tier == 'STANDARD'
+        if: needs.risk-gate.outputs.routing_tier == 'STANDARD'
         run: |
-          dotnet test
+          if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test; else echo 'No .NET project/test file found — skipping dotnet test.'; fi
 
-      - name: Report outcome & update PR commit status
-        if: always()
+      - name: Report outcome feedback
+        if: always() && needs.risk-gate.outputs.prediction_id != ''
         env:
-          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           OUTCOME="PASS"
           [ "${{ job.status }}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
-          curl -sf -X POST "${PREDICTOR_URL}/feedback" \
+          curl -sf --retry 3 --retry-delay 5 --max-time 30 \
+            -X POST "${PREDICTOR_URL}/feedback" \
             -H "Content-Type: application/json" \
-            -d "{\"prediction_id\":\"${{ inputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\",\"run_url\":\"$RUN_URL\"}" || true
+            -d "{\"prediction_id\":\"${{ needs.risk-gate.outputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\",\"run_url\":\"$RUN_URL\"}" || true
